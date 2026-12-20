@@ -1,0 +1,24 @@
+// Copyright 2026 The once_cell-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Cells that are written once, and values that are made when they are first used.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod kept;
+pub mod race;
+pub mod sync;
+pub mod unsync;
+
+/// What holds of every value that a cell takes through a `&`.
+pub trait Law<T> {
+    ghost holds: { T → Type 0 };
+}
+
+/// The law that says nothing.
+pub struct Any;
+
+impl<T> Law<T> for Any {
+    ghost holds = { λ _. ⊤ };
+}

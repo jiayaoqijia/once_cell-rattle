@@ -1,0 +1,340 @@
+// Copyright 2026 The once_cell-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Cells that never make a thread sleep. Threads that find one empty may all make a value, and the first to
+//! store its own wins: the others drop theirs, and take the winner's.
+
+use crate::{Any, Law};
+use core::sync::SetOnce;
+use std::hint;
+use std::marker::{Model, PhantomData};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A cell of one word for a number that isn't 0. A contract sees nothing of it.
+#[derive(Drop)]
+pub struct OnceNonZeroUsize {
+    /// 0 while the cell is empty.
+    inner: AtomicUsize,
+}
+
+impl OnceNonZeroUsize {
+    pub const fn new() -> OnceNonZeroUsize {
+        OnceNonZeroUsize { inner: AtomicUsize::new(0) }
+    }
+
+    #[inline]
+    pub fn get(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.inner.load(Ordering::Acquire))
+    }
+
+    /// It gives `Err(())` if the cell was full.
+    pub fn set(&self, value: NonZeroUsize) -> Result<(), ()> {
+        match self.store_first(value) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// Several threads may run their `f`, and all get the one value that was stored first.
+    #[inline]
+    pub fn get_or_init<F: FnOnce() -> NonZeroUsize + Drop>(&self, f: F) -> NonZeroUsize
+        requires { F-FnOnce.pre f tt }
+    {
+        if let Some(value) = self.get() {
+            return value;
+        }
+        let value = f();
+        match self.store_first(value) {
+            Ok(()) => value,
+            Err(first) => first,
+        }
+    }
+
+    /// As `get_or_init`, but `f` may fail, and then the cell stays as it was.
+    #[inline]
+    pub fn get_or_try_init<F: FnOnce() -> Result<NonZeroUsize, E> + Drop, E>(&self, f: F) -> Result<NonZeroUsize, E>
+        requires { F-FnOnce.pre f tt }
+        ensures { (error : E) → result ≡ Err error → F-FnOnce.post f tt (Err error) }
+    {
+        if let Some(value) = self.get() {
+            return Ok(value);
+        }
+        let value = match f() {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        match self.store_first(value) {
+            Ok(()) => Ok(value),
+            Err(first) => Ok(first),
+        }
+    }
+
+    /// Stores the value if the cell is empty, and else gives the one that is there.
+    #[inline]
+    fn store_first(&self, value: NonZeroUsize) -> Result<(), NonZeroUsize> {
+        match self.inner.compare_exchange(0, value.get(), Ordering::Release, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            Err(found) => match NonZeroUsize::new(found) {
+                Some(first) => Err(first),
+                None => unreachable!(),
+            },
+        }
+    }
+}
+
+impl Default for OnceNonZeroUsize {
+    fn default() -> OnceNonZeroUsize {
+        OnceNonZeroUsize::new()
+    }
+}
+
+/// A cell of one word for a `bool`. A contract sees nothing of it.
+#[derive(Drop)]
+pub struct OnceBool {
+    /// 1 for `true` and 2 for `false`.
+    inner: OnceNonZeroUsize,
+}
+
+impl OnceBool {
+    pub const fn new() -> OnceBool {
+        OnceBool { inner: OnceNonZeroUsize::new() }
+    }
+
+    #[inline]
+    pub fn get(&self) -> Option<bool> {
+        match self.inner.get() {
+            Some(word) => Some(OnceBool::from_usize(word)),
+            None => None,
+        }
+    }
+
+    /// It gives `Err(())` if the cell was full.
+    pub fn set(&self, value: bool) -> Result<(), ()> {
+        self.inner.set(OnceBool::to_usize(value))
+    }
+
+    /// Several threads may run their `f`, and all get the one value that was stored first.
+    #[inline]
+    pub fn get_or_init<F: FnOnce() -> bool + Drop>(&self, f: F) -> bool
+        requires { F-FnOnce.pre f tt }
+    {
+        if let Some(value) = self.get() {
+            return value;
+        }
+        let value = f();
+        match self.inner.store_first(OnceBool::to_usize(value)) {
+            Ok(()) => value,
+            Err(first) => OnceBool::from_usize(first),
+        }
+    }
+
+    /// As `get_or_init`, but `f` may fail, and then the cell stays as it was.
+    #[inline]
+    pub fn get_or_try_init<F: FnOnce() -> Result<bool, E> + Drop, E>(&self, f: F) -> Result<bool, E>
+        requires { F-FnOnce.pre f tt }
+        ensures { (error : E) → result ≡ Err error → F-FnOnce.post f tt (Err error) }
+    {
+        if let Some(value) = self.get() {
+            return Ok(value);
+        }
+        let value = match f() {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        match self.inner.store_first(OnceBool::to_usize(value)) {
+            Ok(()) => Ok(value),
+            Err(first) => Ok(OnceBool::from_usize(first)),
+        }
+    }
+
+    #[inline]
+    fn from_usize(word: NonZeroUsize) -> bool
+        ensures { result ≡ eqb word 1 }
+    {
+        word.get() == 1
+    }
+
+    #[inline]
+    fn to_usize(value: bool) -> NonZeroUsize
+        ensures { result ≡ cond value 1 2 }
+    {
+        match NonZeroUsize::new(if value { 1 } else { 2 }) {
+            Some(word) => word,
+            None => unreachable!(),
+        }
+    }
+}
+
+impl Default for OnceBool {
+    fn default() -> OnceBool {
+        OnceBool::new()
+    }
+}
+
+/// A box that came in through a `&`, and whose value so keeps the cell's law.
+#[keyed_by(Law)]
+struct KeptBox<T, L: Law<T>> {
+    value: Box<T>,
+    of: PhantomData<L>,
+    ghost lawful: { L-Law.holds value },
+}
+
+impl<T: Drop, L: Law<T>> Drop for KeptBox<T, L> {
+    fn drop(&mut self);
+}
+
+/// A cell for a boxed value.
+///
+/// A contract sees what its owner knows of it, as for `unsync::OnceCell`.
+#[keyed_by(Law)]
+pub struct OnceBox<T, L: Law<T> = Any> {
+    /// A value that the owner put in.
+    first: Option<Box<T>>,
+    /// A value that came in through a `&`. It is only written while `first` is empty.
+    late: SetOnce<KeptBox<T, L>>,
+    ghost lawful: { elim first [ Some it ↦ L-Law.holds it | None ↦ ⊤ ] },
+}
+
+impl<T: Drop, L: Law<T>> Drop for OnceBox<T, L> {
+    fn drop(&mut self);
+}
+
+impl<T, L: Law<T>> Model for OnceBox<T, L> {
+    ghost Value = { Option T };
+    ghost OnceBox = { λ first late. first };
+}
+
+impl<T> OnceBox<T, Any> {
+    pub const fn new() -> OnceBox<T>
+        ensures { result ≡ None }
+    {
+        OnceBox::lawful()
+    }
+
+    pub fn with_value(value: Box<T>) -> OnceBox<T>
+        ensures { result ≡ Some value }
+    {
+        OnceBox::lawful_with(value)
+    }
+}
+
+impl<T> Default for OnceBox<T, Any> {
+    ghost is_default = { λ it. it ≡ None };
+
+    fn default() -> OnceBox<T> {
+        OnceBox::new()
+    }
+}
+
+impl<T, L: Law<T>> OnceBox<T, L> {
+    /// An empty cell under the law `L`.
+    pub const fn lawful() -> OnceBox<T, L>
+        ensures { result ≡ None }
+    {
+        OnceBox { first: None, late: SetOnce::new() }
+    }
+
+    /// A cell under the law `L` that holds `value`.
+    pub fn lawful_with(value: Box<T>) -> OnceBox<T, L>
+        requires { L-Law.holds value }
+        ensures { result ≡ Some value }
+    {
+        OnceBox { first: Some(value), late: SetOnce::new() }
+    }
+
+    /// While another thread is storing its value, it gives `None`.
+    #[inline]
+    pub fn get(&self) -> Option<&T>
+        ensures { specs.Found L-Law.holds self.now (elim result [ Some it ↦ Some it.now | None ↦ None ]) }
+    {
+        if let Some(value) = &self.first {
+            return Some(&**value);
+        }
+        match self.late.get() {
+            Some(kept) => Some(&*kept.value),
+            None => None,
+        }
+    }
+
+    /// The box comes back if the cell is full, or another thread is storing its value.
+    pub fn set(&self, value: Box<T>) -> Result<(), Box<T>>
+        requires { L-Law.holds value }
+        ensures { elim self.now [ Some _ ↦ result ≡ Err value | None ↦ (result ≡ Ok tt) ⊎ (result ≡ Err value) ] }
+    {
+        if self.first.is_some() {
+            return Err(value);
+        }
+        match self.late.set(KeptBox { value, of: PhantomData }) {
+            Ok(()) => Ok(()),
+            Err(kept) => {
+                let KeptBox { value, of: _ } = kept;
+                Err(value)
+            }
+        }
+    }
+
+    /// Several threads may run their `f`, and all get the one value that was stored first. A thread whose box
+    /// isn't stored drops it, and spins until the winner's is there.
+    #[inline]
+    #[partial]
+    pub fn get_or_init<F: FnOnce() -> Box<T> + Drop>(&self, f: F) -> &T
+    where
+        T: Drop,
+        requires { F-FnOnce.pre f tt × ((value : T) → F-FnOnce.post f tt value → L-Law.holds value) }
+        ensures { specs.Found L-Law.holds self.now (Some result.now) }
+        ensures unused { (known : T) → self.now ≡ Some known → F-Drop.dropped f }
+        panics_only_if {
+            (self.now ≡ None)
+              ⊎ F-Drop.drop-allows this-call f panic
+              ⊎ ((value : T) × T-Drop.drop-allows this-call value panic)
+        }
+    {
+        if let Some(value) = self.get() {
+            return value;
+        }
+        let _ = self.set(f());
+        self.wait()
+    }
+
+    /// As `get_or_init`, but `f` may fail, and then the cell stays as it was.
+    #[inline]
+    #[partial]
+    pub fn get_or_try_init<F: FnOnce() -> Result<Box<T>, E> + Drop, E>(&self, f: F) -> Result<&T, E>
+    where
+        T: Drop,
+        requires { F-FnOnce.pre f tt × ((value : T) → F-FnOnce.post f tt (Ok value) → L-Law.holds value) }
+        ensures found { (it : _) → result ≡ Ok it → specs.Found L-Law.holds self.now (Some it.now) }
+        ensures failed { (error : E) → result ≡ Err error → (self.now ≡ None) × F-FnOnce.post f tt (Err error) }
+        ensures unused { (known : T) → self.now ≡ Some known → F-Drop.dropped f }
+        panics_only_if {
+            (self.now ≡ None)
+              ⊎ F-Drop.drop-allows this-call f panic
+              ⊎ ((value : T) × T-Drop.drop-allows this-call value panic)
+        }
+    {
+        if let Some(value) = self.get() {
+            return Ok(value);
+        }
+        let value = match f() {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        let _ = self.set(value);
+        Ok(self.wait())
+    }
+
+    /// Spins until the cell is full.
+    #[partial]
+    fn wait(&self) -> &T
+        ensures { specs.Found L-Law.holds self.now (Some result.now) }
+        panics_only_if { ⊥ }
+    {
+        loop {
+            if let Some(value) = self.get() {
+                return value;
+            }
+            hint::spin_loop();
+        }
+    }
+}

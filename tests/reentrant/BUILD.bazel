@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "reentrant",
+    deps = [
+        "@rattle//library/std",
+        "//once_cell:once_cell",
+    ],
+)

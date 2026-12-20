@@ -1,0 +1,32 @@
+// Copyright 2026 The once_cell-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! What the cells keep inside the library's own, of which a contract sees nothing. Each carries its fact as an
+//! invariant, so that whoever takes it out learns that again.
+
+use crate::Law;
+use std::marker::PhantomData;
+
+/// A value that came in through a `&`, and so keeps the cell's law.
+#[keyed_by(Law)]
+pub(crate) struct Kept<T, L: Law<T>> {
+    pub(crate) value: T,
+    pub(crate) of: PhantomData<L>,
+    ghost lawful: { L-Law.holds value },
+}
+
+impl<T: Drop, L: Law<T>> Drop for Kept<T, L> {
+    fn drop(&mut self);
+}
+
+/// A function that makes a lawful value, for a `Lazy` to call.
+#[keyed_by(Law)]
+pub(crate) struct Init<T, F: FnOnce() -> T, L: Law<T>> {
+    pub(crate) f: F,
+    pub(crate) of: PhantomData<(T, L)>,
+    ghost makes_lawful: { F-FnOnce.pre f tt × ((value : T) → F-FnOnce.post f tt value → L-Law.holds value) },
+}
+
+impl<T, F: FnOnce() -> T + Drop, L: Law<T>> Drop for Init<T, F, L> {
+    fn drop(&mut self);
+}

@@ -1,0 +1,22 @@
+-- Copyright 2026 The once_cell-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a contract says of a cell that is written once.
+--
+-- A contract sees a cell as an `Option T`, which is what its owner knows of it. `Some x` says that the cell holds
+-- `x`. `None` says nothing: the cell may be empty, or a call through a `&` may have filled it.
+pub mod Lemmas
+
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ◌≡◌
+
+-- A value that is there keeps the cell's law.
+abbrev pub Lawful : {T : Type 0} → (T → Type 0) → Option T → Type 0
+Lawful law got = elim got [ Some value ↦ law value | None ↦ ⊤ ]
+
+-- A known value is found as it is.
+abbrev pub Known : {T : Type 0} → Option T → Option T → Type 0
+Known known got = elim known [ Some value ↦ got ≡ Some value | None ↦ ⊤ ]
+
+-- What a reader may find in a cell that is known as `known`, under the law `law`.
+abbrev pub Found : {T : Type 0} → (T → Type 0) → Option T → Option T → Type 0
+Found law known got = Known known got × Lawful law got

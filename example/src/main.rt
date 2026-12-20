@@ -1,0 +1,111 @@
+// Copyright 2026 The once_cell-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Fills cells once, and proves what a reader finds in a cell that anyone may have filled.
+
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.once_cell.specs use Found };
+
+use once_cell::Law;
+use once_cell::unsync::{Lazy, OnceCell};
+
+/// The law of a cell that only ever holds 1 + 2 + .. + 100.
+pub struct IsTheSum;
+
+impl Law<u64> for IsTheSum {
+    ghost holds = { λ it. it ≡ 5050 };
+}
+
+/// Adds the numbers up to `n`.
+#[total]
+fn sum_to(n: u64) -> u64
+    requires { n ≤ 1000 }
+    ensures { result * 2 ≡ n * (n + 1) }
+{
+    let mut sum = 0;
+    let mut i = 0;
+    'add: while i < n {
+        i += 1;
+        sum += i;
+    }
+    sum
+}
+
+/// Reads the sum from a cell, and works it out if the cell is empty. Whoever filled the cell, and whenever,
+/// the answer is 5050.
+pub fn the_sum(cell: &OnceCell<u64, IsTheSum>) -> u64
+    ensures { result ≡ 5050 }
+    total_if { ⊤ }
+    panics_only_if { ⊤ }
+{
+    *cell.get_or_init(|| ensures { result ≡ 5050 } { sum_to(100) })
+}
+
+/// Takes a cell that its owner filled, lends it out, and reads it. The value is the owner's own.
+#[total]
+pub fn kept(value: u64) -> u64
+    ensures { result ≡ value }
+{
+    let cell: OnceCell<u64> = OnceCell::with_value(value);
+    let seen = read(&cell);
+    match seen {
+        Some(it) => it,
+        None => value,
+    }
+}
+
+#[total]
+fn read(cell: &OnceCell<u64>) -> Option<u64>
+    ensures { Found (λ _. ⊤) cell.now result }
+{
+    match cell.get() {
+        Some(it) => Some(*it),
+        None => None,
+    }
+}
+
+/// The calls that README.md shows.
+#[unconfined]
+fn shown() {
+    let cell: OnceCell<u64> = OnceCell::new();
+    assert!(cell.get().is_none());
+    assert!(*cell.get_or_init(|| 92) == 92);
+    assert!(cell.set(7) == Err(7));
+    assert!(cell.get() == Some(&92));
+    assert!(cell.into_inner() == Some(92));
+
+    let lazy = Lazy::new(|| 6 * 7);
+    assert!(Lazy::get(&lazy).is_none());
+    assert!(*lazy == 42);
+}
+
+#[unconfined]
+fn main() {
+    shown();
+    let cell: OnceCell<u64, IsTheSum> = OnceCell::lawful();
+    assert!(cell.get().is_none());
+    assert!(the_sum(&cell) == 5050);
+    assert!(cell.set(5050) == Err(5050));
+    assert!(cell.get() == Some(&5050));
+    assert!(cell.into_inner() == Some(5050));
+
+    let mut plain: OnceCell<String> = OnceCell::with_value(String::from("kiwi"));
+    if let Some(text) = plain.get_mut() {
+        text.push('s');
+    }
+    assert!(plain.take() == Some(String::from("kiwis")));
+    assert!(plain.get().is_none());
+    assert!(plain.try_insert(String::from("plum")).is_ok());
+
+    let lazy = Lazy::new(|| sum_to(10));
+    assert!(Lazy::get(&lazy).is_none());
+    assert!(*Lazy::force(&lazy) == 55);
+    assert!(*lazy == 55);
+    assert!(kept(7) == 7);
+    println!("{} {}", the_sum(&cell_of_the_sum()), *lazy);
+}
+
+fn cell_of_the_sum() -> OnceCell<u64, IsTheSum> {
+    OnceCell::lawful()
+}

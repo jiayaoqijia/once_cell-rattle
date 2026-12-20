@@ -1,0 +1,15 @@
+-- Copyright 2026 The once_cell-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+use Rattle.example.crate.given {𝓁} as asked_for
+from std.Path use ◌≡◌
+
+abbrev pub sum_to : asked_for.sum_to-given
+sum_to = record {
+  add = λ now. (now.sum * 2 ≡ now.i * (now.i + 1)) × (now.i ≤ now.n);
+  add-measure = λ now. now.n - now.i;
+}

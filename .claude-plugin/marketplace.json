@@ -1,0 +1,15 @@
+{
+  "name": "once_cell-rattle",
+  "owner": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "description": "Use once_cell-rattle, cells that are written once and lazy values for Rattle, with proved contracts: what the owner put in is what a reader finds, and every value keeps the cell's law.",
+  "plugins": [
+    {
+      "name": "once_cell-rattle",
+      "source": "./",
+      "description": "Use once_cell-rattle, cells that are written once and lazy values for Rattle, with proved contracts: what the owner put in is what a reader finds, and every value keeps the cell's law."
+    }
+  ]
+}

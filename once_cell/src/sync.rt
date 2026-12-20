@@ -1,0 +1,410 @@
+// Copyright 2026 The once_cell-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Cells that threads share. A thread that finds another one filling a cell waits for it.
+
+use crate::kept::{Init, Kept};
+use crate::{Any, Law};
+use core::panicking::abort;
+use std::marker::{Model, PhantomData};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Mutex, OnceLock};
+
+/// A cell that is written at most once through a `&`, by any thread.
+///
+/// A contract sees what its owner knows of it, as for `unsync::OnceCell`.
+#[keyed_by(Law)]
+pub struct OnceCell<T, L: Law<T> = Any> {
+    /// A value that the owner put in, or found.
+    first: Option<T>,
+    /// A value that came in through a `&`. It is only written while `first` is empty, under `gate`.
+    late: OnceLock<Kept<T, L>>,
+    /// Held by the one thread that may fill `late`, also while it makes the value.
+    gate: Mutex<()>,
+    ghost lawful: { elim first [ Some it ↦ L-Law.holds it | None ↦ ⊤ ] },
+}
+
+impl<T: Drop, L: Law<T>> Drop for OnceCell<T, L> {
+    fn drop(&mut self);
+}
+
+impl<T, L: Law<T>> Model for OnceCell<T, L> {
+    ghost Value = { Option T };
+    ghost OnceCell = { λ first late gate. first };
+}
+
+impl<T, L: Law<T>> OnceCell<T, L> {
+    /// An empty cell under the law `L`.
+    pub const fn lawful() -> OnceCell<T, L>
+        ensures { result ≡ None }
+    {
+        OnceCell { first: None, late: OnceLock::new(), gate: Mutex::new(()) }
+    }
+
+    /// A cell under the law `L` that holds `value`.
+    pub const fn lawful_with(value: T) -> OnceCell<T, L>
+        requires { L-Law.holds value }
+        ensures { result ≡ Some value }
+    {
+        OnceCell { first: Some(value), late: OnceLock::new(), gate: Mutex::new(()) }
+    }
+
+    /// It never waits. While another thread is filling the cell, it gives `None`.
+    #[inline]
+    pub fn get(&self) -> Option<&T>
+        ensures { specs.Found L-Law.holds self.now (elim result [ Some it ↦ Some it.now | None ↦ None ]) }
+    {
+        if let Some(value) = &self.first {
+            return Some(value);
+        }
+        match self.late.get() {
+            Some(kept) => Some(&kept.value),
+            None => None,
+        }
+    }
+
+    /// Waits until the cell is full.
+    #[partial]
+    pub fn wait(&self) -> &T
+        ensures { specs.Found L-Law.holds self.now (Some result.now) }
+        panics_only_if { ⊥ }
+    {
+        if let Some(value) = &self.first {
+            return value;
+        }
+        &self.late.wait().value
+    }
+
+    /// The value comes back if the cell is full. It waits for a thread that is filling the cell.
+    #[partial]
+    pub fn set(&self, value: T) -> Result<(), T>
+        requires { L-Law.holds value }
+        ensures { elim self.now [ Some _ ↦ result ≡ Err value | None ↦ (result ≡ Ok tt) ⊎ (result ≡ Err value) ] }
+        panics_only_if { ⊥ }
+    {
+        if self.first.is_some() {
+            return Err(value);
+        }
+        let guard = self.gate.lock();
+        let outcome = self.late.set(Kept { value, of: PhantomData });
+        drop(guard);
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(kept) => {
+                let Kept { value, of: _ } = kept;
+                Err(value)
+            }
+        }
+    }
+
+    /// Gives the cell's value. If it was full, `value` comes back too.
+    #[partial]
+    pub fn try_insert(&self, value: T) -> Result<&T, (&T, T)>
+        requires { L-Law.holds value }
+        ensures {
+            elim result [
+              | Ok it ↦ (self.now ≡ None) × L-Law.holds it.now
+              | Err refused ↦ (refused.1 ≡ value) × specs.Found L-Law.holds self.now (Some refused.0.now)
+            ]
+        }
+        panics_only_if { ⊥ }
+    {
+        if let Some(old) = &self.first {
+            return Err((old, value));
+        }
+        let guard = self.gate.lock();
+        let outcome = self.late.set(Kept { value, of: PhantomData });
+        drop(guard);
+        match outcome {
+            Ok(()) => Ok(&self.late.wait().value),
+            Err(kept) => {
+                let Kept { value, of: _ } = kept;
+                Err((&self.late.wait().value, value))
+            }
+        }
+    }
+
+    /// Only one thread runs its `f`, and the others wait for it. It deadlocks if `f` fills the cell itself.
+    #[inline]
+    #[partial]
+    pub fn get_or_init<F: FnOnce() -> T + Drop>(&self, f: F) -> &T
+        requires { F-FnOnce.pre f tt × ((value : T) → F-FnOnce.post f tt value → L-Law.holds value) }
+        ensures { specs.Found L-Law.holds self.now (Some result.now) }
+        ensures unused { (known : T) → self.now ≡ Some known → F-Drop.dropped f }
+        panics_only_if { (self.now ≡ None) ⊎ F-Drop.drop-allows this-call f panic }
+    {
+        if let Some(value) = self.get() {
+            return value;
+        }
+        let guard = self.gate.lock();
+        if let Some(value) = self.get() {
+            return value;
+        }
+        let value = f();
+        let outcome = self.late.set(Kept { value, of: PhantomData });
+        drop(guard);
+        match outcome {
+            Ok(()) => &self.late.wait().value,
+            Err(_refused) => abort("reentrant init"),
+        }
+    }
+
+    /// As `get_or_init`, but `f` may fail. Then the cell stays as it was, and another thread may try.
+    #[inline]
+    #[partial]
+    pub fn get_or_try_init<F: FnOnce() -> Result<T, E> + Drop, E>(&self, f: F) -> Result<&T, E>
+        requires { F-FnOnce.pre f tt × ((value : T) → F-FnOnce.post f tt (Ok value) → L-Law.holds value) }
+        ensures found { (it : _) → result ≡ Ok it → specs.Found L-Law.holds self.now (Some it.now) }
+        ensures failed { (error : E) → result ≡ Err error → (self.now ≡ None) × F-FnOnce.post f tt (Err error) }
+        ensures unused { (known : T) → self.now ≡ Some known → F-Drop.dropped f }
+        panics_only_if { (self.now ≡ None) ⊎ F-Drop.drop-allows this-call f panic }
+    {
+        if let Some(value) = self.get() {
+            return Ok(value);
+        }
+        let guard = self.gate.lock();
+        if let Some(value) = self.get() {
+            return Ok(value);
+        }
+        let value = match f() {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        let outcome = self.late.set(Kept { value, of: PhantomData });
+        drop(guard);
+        match outcome {
+            Ok(()) => Ok(&self.late.wait().value),
+            Err(_refused) => abort("reentrant init"),
+        }
+    }
+
+    pub fn take(&mut self) -> Option<T>
+        ensures { specs.Found L-Law.holds self.old result }
+        ensures empties { self.new ≡ None }
+    {
+        match self.first.take() {
+            Some(value) => Some(value),
+            None => match self.late.take() {
+                Some(kept) => {
+                    let Kept { value, of: _ } = kept;
+                    Some(value)
+                }
+                None => None,
+            },
+        }
+    }
+
+    pub fn into_inner(self) -> Option<T>
+    where
+        T: Drop,
+        ensures { specs.Found L-Law.holds self result }
+    {
+        let OnceCell { first, late, gate: _ } = self;
+        match first {
+            Some(value) => Some(value),
+            None => match late.into_inner() {
+                Some(kept) => {
+                    let Kept { value, of: _ } = kept;
+                    Some(value)
+                }
+                None => None,
+            },
+        }
+    }
+}
+
+impl<T> OnceCell<T, Any> {
+    pub const fn new() -> OnceCell<T>
+        ensures { result ≡ None }
+    {
+        OnceCell::lawful()
+    }
+
+    pub const fn with_value(value: T) -> OnceCell<T>
+        ensures { result ≡ Some value }
+    {
+        OnceCell::lawful_with(value)
+    }
+
+    /// Only a cell with no law lends its value for writing.
+    pub fn get_mut(&mut self) -> Option<&mut T>
+    where
+        T: Drop,
+        ensures lends { specs.Known self.old (elim result [ Some it ↦ Some it.old | None ↦ None ]) }
+        ensures writes_back { self.new ≡ elim result [ Some it ↦ Some it.new | None ↦ None ] }
+    {
+        if self.first.is_none() {
+            if let Some(kept) = self.late.take() {
+                let Kept { value, of: _ } = kept;
+                self.first = Some(value);
+            }
+        }
+        self.first.as_mut()
+    }
+}
+
+impl<T> Default for OnceCell<T, Any> {
+    ghost is_default = { λ it. it ≡ None };
+
+    fn default() -> OnceCell<T> {
+        OnceCell::new()
+    }
+}
+
+impl<T> From<T> for OnceCell<T, Any> {
+    ghost from_gives = { λ value it. it ≡ Some value };
+
+    fn from(value: T) -> OnceCell<T> {
+        OnceCell::with_value(value)
+    }
+}
+
+/// A value that is made by the first thread to use it.
+///
+/// A contract sees what the owner knows of its value, as for a `OnceCell`.
+#[keyed_by(Law)]
+pub struct Lazy<T, F: FnOnce() -> T = fn() -> T, L: Law<T> = Any> {
+    cell: OnceCell<T, L>,
+    /// The function, until a thread takes it to make the value.
+    init: Mutex<Option<Init<T, F, L>>>,
+}
+
+impl<T: Drop, F: FnOnce() -> T + Drop, L: Law<T>> Drop for Lazy<T, F, L> {
+    fn drop(&mut self);
+}
+
+impl<T, F: FnOnce() -> T, L: Law<T>> Model for Lazy<T, F, L> {
+    ghost Value = { Option T };
+    ghost Lazy = { λ cell init. cell };
+}
+
+impl<T, F: FnOnce() -> T, L: Law<T>> Lazy<T, F, L> {
+    /// A `Lazy` under the law `L`, which the value that `init` makes has to keep.
+    pub const fn lawful(init: F) -> Lazy<T, F, L>
+        requires { F-FnOnce.pre init tt × ((value : T) → F-FnOnce.post init tt value → L-Law.holds value) }
+        ensures { result ≡ None }
+    {
+        Lazy { cell: OnceCell::lawful(), init: Mutex::new(Some(Init { f: init, of: PhantomData })) }
+    }
+
+    /// Gives the value, or else the function that would have made it.
+    pub fn into_value(this: Lazy<T, F, L>) -> Result<T, F>
+    where
+        T: Drop,
+        F: Drop,
+        ensures made { (value : T) → result ≡ Ok value → specs.Found L-Law.holds this (Some value) }
+        ensures unused { (init : F) → result ≡ Err init → this ≡ None }
+        total_if {
+            ((value : T) → T-Drop.drop-total_if this-call value) × ((f : F) → F-Drop.drop-total_if this-call f)
+        }
+        panics_only_if {
+            (this ≡ None)
+              ⊎ ((value : T) × T-Drop.drop-allows this-call value panic)
+              ⊎ ((f : F) × F-Drop.drop-allows this-call f panic)
+        }
+    {
+        let Lazy { cell, init } = this;
+        let init = init.into_inner();
+        match cell.into_inner() {
+            Some(value) => {
+                if let Some(Init { f: _unused, of: _ }) = init {}
+                Ok(value)
+            }
+            None => match init {
+                Some(Init { f, of: _ }) => Err(f),
+                None => abort("Lazy instance has previously been poisoned"),
+            },
+        }
+    }
+
+    /// Makes the value if there is none yet. Only one thread does, and the others wait for it. It deadlocks if
+    /// the function that makes the value uses this `Lazy`.
+    #[inline]
+    #[partial]
+    pub fn force(this: &Lazy<T, F, L>) -> &T
+        ensures { specs.Found L-Law.holds this.now (Some result.now) }
+        panics_only_if { this.now ≡ None }
+    {
+        this.cell.get_or_init(||
+            ensures { L-Law.holds result }
+        {
+            match Lazy::take_init(this) {
+                Some(Init { f, of: _ }) => f(),
+                None => abort("Lazy instance has previously been poisoned"),
+            }
+        })
+    }
+
+    /// Takes the function, if no thread has yet.
+    #[partial]
+    fn take_init(this: &Lazy<T, F, L>) -> Option<Init<T, F, L>>
+        panics_only_if { ⊥ }
+    {
+        let mut guard = this.init.lock();
+        let init = guard.take();
+        drop(guard);
+        init
+    }
+
+    #[inline]
+    pub fn get(this: &Lazy<T, F, L>) -> Option<&T>
+        ensures { specs.Found L-Law.holds this.now (elim result [ Some it ↦ Some it.now | None ↦ None ]) }
+    {
+        this.cell.get()
+    }
+}
+
+impl<T, F: FnOnce() -> T> Lazy<T, F, Any> {
+    pub const fn new(init: F) -> Lazy<T, F>
+        requires { F-FnOnce.pre init tt }
+        ensures { result ≡ None }
+    {
+        Lazy::lawful(init)
+    }
+
+    /// As `force`, for an owner. The value is known from then on.
+    #[partial]
+    pub fn force_mut(this: &mut Lazy<T, F, Any>) -> &mut T
+    where
+        T: Drop,
+        F: Drop,
+        ensures lends { specs.Known this.old (Some result.old) }
+        ensures writes_back { this.new ≡ Some result.new }
+        panics_only_if { (this.old ≡ None) ⊎ ((value : T) × T-Drop.drop-allows this-call value panic) }
+    {
+        if this.cell.get_mut().is_none() {
+            let value = match Lazy::take_init(this) {
+                Some(Init { f, of: _ }) => f(),
+                None => abort("Lazy instance has previously been poisoned"),
+            };
+            this.cell = OnceCell::with_value(value);
+        }
+        this.cell.get_mut().unwrap()
+    }
+
+    pub fn get_mut(this: &mut Lazy<T, F, Any>) -> Option<&mut T>
+    where
+        T: Drop,
+        ensures lends { specs.Known this.old (elim result [ Some it ↦ Some it.old | None ↦ None ]) }
+        ensures writes_back { this.new ≡ elim result [ Some it ↦ Some it.new | None ↦ None ] }
+    {
+        this.cell.get_mut()
+    }
+}
+
+impl<T, F: FnOnce() -> T, L: Law<T>> Deref for Lazy<T, F, L> {
+    type Target = T;
+
+    #[inline]
+    #[partial]
+    fn deref(&self) -> &T {
+        Lazy::force(self)
+    }
+}
+
+impl<T: Drop, F: FnOnce() -> T + Drop> DerefMut for Lazy<T, F, Any> {
+    #[partial]
+    fn deref_mut(&mut self) -> &mut T {
+        Lazy::force_mut(self)
+    }
+}
