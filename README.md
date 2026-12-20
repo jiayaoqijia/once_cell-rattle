@@ -135,11 +135,12 @@ mkdir -p tests/vectors
 (cd tests/oracle && cargo run --release > ../vectors/once_cell.txt)
 bazel run //tests/vector_test -- $PWD/tests/vectors/once_cell.txt
 
-# A function that fills its own cell: the Rust crate's panics, and then the same three cases here
+# A function that fills its own cell: the Rust crate's panics, and then the same three cases here.
+# Each of the three runs has to die with "reentrant init".
 (cd tests/oracle && cargo run --release -- panics)
-bazel run //tests/reentrant -- set
-bazel run //tests/reentrant -- get_or_init
-bazel run //tests/reentrant -- get_or_try_init
+for which in set get_or_init get_or_try_init; do
+    if bazel run //tests/reentrant -- $which; then echo "$which: did not die"; false; fi
+done
 ```
 
 The vector test ends with `N passed, 0 failed`. Each of the last three commands is meant to end with the message
