@@ -44,6 +44,13 @@
 > **This is a research project, and it isn't ready for production.** Rattle is itself a research preview, and
 > nobody has audited this code for security. The interface may change without notice.
 
+> [!IMPORTANT]
+> **The main promise of a once cell is tested here, not proved.** That a value set through a `&` is the one that
+> later calls find, that a second `set` fails, and that of several threads exactly one fills the cell: a contract in
+> Rattle can't say these, because it can't see inside a cell that a `&` may change. What is proved is less: what a
+> cell's owner knows of it, a law that every stored value keeps, and that no built program has undefined behaviour.
+> Cells in a `static`, the main use of `Lazy` in Rust, [don't build yet](#what-is-missing).
+
 A `OnceCell` is empty or holds one value. It can be filled through a shared reference, but only once, so a reader may
 keep a plain `&T` to what is inside. A `Lazy` is a cell with the function that fills it at the first use. This library
 has both for one thread and for many, and three small cells that never put a thread to sleep.
